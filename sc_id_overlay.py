@@ -1,0 +1,943 @@
+"""SolidCraft sketch ID overlay.
+
+Draws sketch curve / point ids (l12, a1, c1, p8 ...) over the SolidCraft
+viewport while a sketch is being edited. Read-only: it only calls
+sketch.inspect, selection.get and ui.worldToScreen on the control port.
+
+Hotkeys (global):
+  Ctrl+Alt+L  labels on/off
+  Ctrl+Alt+P  point labels on/off
+  Ctrl+Alt+Q  quit
+A tray icon offers the same.
+"""
+import ctypes
+import ctypes.wintypes as W
+import json
+import math
+import os
+import socket
+import sys
+import threading
+import time
+
+os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "0")  # draw in physical pixels
+
+from PySide6.QtCore import QObject, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import (QAction, QColor, QFont, QFontMetrics, QIcon, QPainter,
+                           QPen, QPixmap, QRegion)
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
+
+user32 = ctypes.windll.user32
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    pass
+
+CONTROL_DIR = os.path.join(os.environ["LOCALAPPDATA"], "SolidCraft", "control")
+# Written by sc_point.py (or any agent):
+# {"marks": [{"key", "ids": [...], "note", "color", "sketch"?, "until"?: epoch}]}
+HIGHLIGHT_FILE = os.path.join(os.environ["LOCALAPPDATA"], "sc_id_overlay", "highlight.json")
+
+NAMED_COLORS = {
+    "pink": (255, 40, 200), "red": (235, 50, 50), "blue": (40, 130, 255),
+    "green": (30, 180, 90), "orange": (255, 140, 0), "purple": (150, 80, 255),
+}
+
+
+def mark_color(mark):
+    c = (mark or {}).get("color") or "pink"
+    if c in NAMED_COLORS:
+        return QColor(*NAMED_COLORS[c])
+    q = QColor(c)
+    return q if q.isValid() else QColor(*NAMED_COLORS["pink"])
+
+
+def read_highlight(sketch_name):
+    """Marks still in force for this sketch, by id: {id: mark}."""
+    try:
+        with open(HIGHLIGHT_FILE, encoding="utf-8") as f:
+            h = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    marks = h.get("marks")
+    if marks is None and h.get("ids"):          # the first, single-mark format
+        marks = [h]
+    out = {}
+    now = time.time()
+    for i, m in enumerate(marks or []):
+        if m.get("until") and now > m["until"]:
+            continue
+        if m.get("sketch") and m["sketch"] != sketch_name:
+            continue
+        m["_i"] = i
+        for x in m.get("ids") or []:
+            out.setdefault(x, m)
+    return out
+PROJECT_HZ = 30        # camera follow rate
+SKETCH_EVERY = 0.4     # seconds between sketch / selection reads
+
+# ---------------------------------------------------------------- control port
+
+
+class Control:
+    def __init__(self):
+        self.sock = None
+        self.f = None
+        self.n = 0
+
+    def connect(self):
+        port = int(open(os.path.join(CONTROL_DIR, "current.port")).read().strip())
+        token = open(os.path.join(CONTROL_DIR, f"{port}.token")).read().strip()
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.f = self.sock.makefile("rwb")
+        self.n = 0
+        self._token = token
+
+    def close(self):
+        try:
+            if self.sock:
+                self.sock.close()
+        finally:
+            self.sock = self.f = None
+
+    def call(self, method, params=None):
+        if self.f is None:
+            self.connect()
+        self.n += 1
+        req = {"id": self.n, "method": method, "params": params or {}}
+        if self.n == 1:
+            req["token"] = self._token
+        try:
+            self.f.write((json.dumps(req) + "\n").encode())
+            self.f.flush()
+            line = self.f.readline()
+        except OSError:
+            self.close()
+            raise
+        if not line:
+            self.close()
+            raise ConnectionError("closed")
+        return json.loads(line)
+
+    def engine(self, command, params=None):
+        # animate: false keeps the app's agent cursor from gliding to the
+        # command's ribbon button on every poll (and answers at once)
+        return self.call("engine.execute", {"command": command, "params": params or {},
+                                            "animate": False})
+
+
+# ---------------------------------------------------------------- sketch model
+
+
+def to_world(plane, at):
+    o, x, y = plane["origin"], plane["x_dir"], plane["y_dir"]
+    return [o[i] + at[0] * x[i] + at[1] * y[i] for i in range(3)]
+
+
+def curve_anchor(c):
+    """A 2D point on the curve where its label goes, plus an extra point that
+    gives the curve's direction there (for offsetting the label)."""
+    t = c.get("type")
+    if t == "line" and c.get("start_at") and c.get("end_at"):
+        s, e = c["start_at"], c["end_at"]
+        return [(s[0] + e[0]) / 2, (s[1] + e[1]) / 2], s, e
+    if t == "arc" and c.get("center_at") and c.get("start_at") and c.get("end_at"):
+        cx, cy = c["center_at"]
+        s, e = c["start_at"], c["end_at"]
+        r = c.get("radius") or math.hypot(s[0] - cx, s[1] - cy)
+        a0 = math.atan2(s[1] - cy, s[0] - cx)
+        a1 = math.atan2(e[1] - cy, e[0] - cx)
+        sweep = (a1 - a0) % (2 * math.pi)  # counter-clockwise from start to end
+        am = a0 + sweep / 2
+        m = [cx + r * math.cos(am), cy + r * math.sin(am)]
+        d = 0.05
+        p = [cx + r * math.cos(am - d), cy + r * math.sin(am - d)]
+        q = [cx + r * math.cos(am + d), cy + r * math.sin(am + d)]
+        return m, p, q
+    if t == "circle" and c.get("center_at"):
+        cx, cy = c["center_at"]
+        r = c["radius"]
+        am = math.radians(45)
+        m = [cx + r * math.cos(am), cy + r * math.sin(am)]
+        p = [cx + r * math.cos(am - 0.05), cy + r * math.sin(am - 0.05)]
+        q = [cx + r * math.cos(am + 0.05), cy + r * math.sin(am + 0.05)]
+        return m, p, q
+    if t == "spline" and c.get("points_at"):
+        pts = [p for p in c["points_at"] if p]
+        if pts:
+            i = len(pts) // 2
+            j = min(i + 1, len(pts) - 1)
+            k = max(i - 1, 0)
+            return pts[i], pts[k], pts[j]
+    for key in ("center_at", "start_at", "apex_at"):
+        if c.get(key):
+            p = c[key]
+            return p, p, [p[0] + 1, p[1]]
+    return None
+
+
+class Label:
+    __slots__ = ("text", "kind", "world", "dir_a", "dir_b", "construction",
+                 "fixed", "free", "selected", "target")
+
+    def __init__(self, text, kind, world, dir_a=None, dir_b=None, construction=False,
+                 fixed=False, free=False):
+        self.text = text
+        self.kind = kind          # "curve" or "point"
+        self.world = world
+        self.dir_a = dir_a
+        self.dir_b = dir_b
+        self.construction = construction
+        self.fixed = fixed
+        self.free = free          # not fully constrained
+        self.selected = False
+        self.target = None        # the mark pointing at it from outside ("ここやで")
+
+
+def build_labels(sk):
+    plane = sk.get("world_plane") or sk["plane"]
+    labels = []
+    for c in sk.get("curves", []):
+        a = curve_anchor(c)
+        if not a:
+            continue
+        m, p, q = a
+        labels.append(Label(c["id"], "curve", to_world(plane, m), to_world(plane, p),
+                            to_world(plane, q), c.get("construction", False),
+                            c.get("fixed", False), not c.get("fully_constrained", True)))
+    for p in sk.get("points", []):
+        w = p.get("world") or to_world(plane, p["at"])
+        labels.append(Label(p["id"], "point", w, fixed=p.get("fixed", False),
+                            free=not p.get("fully_constrained", True)))
+    return labels
+
+
+def selected_ids(sel):
+    out = set()
+    if not sel:
+        return out
+    for it in sel.get("items", []):
+        if isinstance(it, dict):
+            for k in ("id", "curve", "point"):
+                v = it.get(k)
+                if isinstance(v, str):
+                    out.add(v)
+        elif isinstance(it, str):
+            out.add(it.split()[-1])
+    return out
+
+
+# ---------------------------------------------------------------- poller
+
+
+GEOMETRY_EVERY = 2.0   # seconds between model.edges / model.faces reads
+
+
+def split_top(name):
+    """'A(x|y)|B' -> ['A(x|y)', 'B']: split on | outside brackets."""
+    out, depth, cur = [], 0, ""
+    for ch in name:
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        if ch == "|" and depth == 0:
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    out.append(cur)
+    return out
+
+
+def parse_geo_id(gid):
+    """body:Body1 / face:Body1:12 / face:Body1:F14:start / edge:Body1:5
+    -> (kind, body, which) or None for a sketch id."""
+    for kind in ("body", "face", "edge"):
+        if gid.startswith(kind + ":"):
+            rest = gid[len(kind) + 1:]
+            if kind == "body":
+                return (kind, rest, None)
+            body, _, which = rest.partition(":")
+            if body and which:
+                return (kind, body, which)
+    return None
+
+
+def edge_polyline(e, n=12):
+    """World points along an edge: a straight segment, or the circle through
+    start, mid and end."""
+    s, m, t = e.get("start"), e.get("mid"), e.get("end")
+    if not (s and m and t):
+        return None
+    sub = lambda a, b: [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    cross = lambda a, b: [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    dot = lambda a, b: a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    a, b = sub(s, m), sub(t, m)
+    w = cross(a, b)
+    ww = dot(w, w)
+    chord = math.sqrt(dot(sub(t, s), sub(t, s)))
+    if ww < 1e-12 * max(chord, 1e-9) ** 4:
+        # straight, or a full circle (start == end) whose plane 3 points can't give
+        return [s, m, t]
+    # circumcentre of s, m, t
+    aa, bb = dot(a, a), dot(b, b)
+    cvec = cross([aa * b[i] - bb * a[i] for i in range(3)], w)
+    c = [m[i] + cvec[i] / (2 * ww) for i in range(3)]
+    u = sub(s, c)
+    r = math.sqrt(dot(u, u))
+    nrm = [w[i] / math.sqrt(ww) for i in range(3)]
+    v = cross(nrm, u)
+    ang = lambda p: math.atan2(dot(sub(p, c), v), dot(sub(p, c), u))
+    am, at = ang(m) % (2 * math.pi), ang(t) % (2 * math.pi)
+    sweep = at if am < at else at - 2 * math.pi   # the way round that passes mid
+    pts = []
+    for k in range(n + 1):
+        q = sweep * k / n
+        pts.append([c[i] + u[i] * math.cos(q) + v[i] * math.sin(q) for i in range(3)])
+    return pts
+
+
+class Geo:
+    __slots__ = ("text", "kind", "world", "lines", "target")
+
+    def __init__(self, text, kind, world, lines):
+        self.text, self.kind, self.world, self.lines = text, kind, world, lines
+        self.target = None
+
+
+def build_geo(ref, gid, geo):
+    kind, body, which = ref
+    edges, faces = geo["edges"], geo["faces"]
+    if kind == "body":
+        lines = [pl for pl in (edge_polyline(e, 6) for e in edges) if pl]
+        if not lines:
+            return None
+        mids = [e["mid"] for e in edges if e.get("mid")]
+        c = [sum(p[i] for p in mids) / len(mids) for i in range(3)]
+        return Geo(body, "body", c, lines)
+    if kind == "edge":
+        e = next((e for e in edges if str(e.get("index")) == which or e.get("name") == which), None)
+        pl = e and edge_polyline(e, 24)
+        return Geo(f"{body} e{e['index']}", "edge", e["mid"], [pl]) if pl else None
+    f = next((f for f in faces if str(f.get("index")) == which or f.get("name") == which), None)
+    if not f:
+        return None
+    lines = [pl for pl in (edge_polyline(e) for e in edges
+                           if f["name"] in split_top(e.get("name", ""))) if pl]
+    return Geo(f"{body} f{f['index']}", "face", f.get("point") or f["centroid"], lines)
+
+
+class Poller(QObject):
+    frame = Signal(object)    # (labels, screen positions, viewport, geos) or None
+    celebrate = Signal(str)   # a sketch just reached 0 degrees of freedom
+    status = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.running = True
+        self.ctl = Control()
+        self.note = ""
+
+    def body_geometry(self, body, cache, now):
+        """model.edges / model.faces of a body, refreshed every GEOMETRY_EVERY s."""
+        hit = cache.get(body)
+        if hit and now - hit[0] < GEOMETRY_EVERY:
+            return hit[1]
+        e = self.ctl.engine("model.edges", {"body": body})
+        f = self.ctl.engine("model.faces", {"body": body})
+        geo = None
+        if e.get("ok") and f.get("ok"):
+            geo = {"edges": e["result"].get("edges", []), "faces": f["result"].get("faces", [])}
+        # a body that isn't there is not asked again until the model changes,
+        # so a wrong name doesn't keep raising error toasts in the app
+        cache[body] = (now if geo else now + 1e9, geo)
+        return geo
+
+    def run(self):
+        labels, geos, last_sketch = [], [], 0.0
+        viewport, have_sketch = None, None
+        cache, revision, last_dof = {}, None, None
+        while self.running:
+            t0 = time.time()
+            try:
+                if t0 - last_sketch > SKETCH_EVERY:
+                    last_sketch = t0
+                    # ask whether a sketch is open first: a failing sketch.inspect
+                    # would show an error toast in the app
+                    doc = self.ctl.call("document.inspect", {
+                        "measure": False, "sketches": False, "timeline": False,
+                        "bodies": False, "joints": False})
+                    d = doc.get("result") or {}
+                    if d.get("revision") != revision:
+                        revision = d.get("revision")
+                        cache.clear()          # the model changed: re-read edges/faces
+                    sk = None
+                    if d.get("active_sketch") is not None:
+                        r = self.ctl.engine("sketch.inspect", {"sketch": d["active_sketch"]})
+                        sk = r["result"] if r.get("ok") else None
+                    targets = read_highlight(sk.get("name") if sk else None)
+                    labels = build_labels(sk) if sk else []
+                    if sk:
+                        sel = self.ctl.engine("selection.get")
+                        ids = selected_ids(sel.get("result") if sel.get("ok") else None)
+                        for lb in labels:
+                            lb.selected = lb.text in ids
+                            lb.target = targets.get(lb.text)
+                    geos = []
+                    for gid, mark in targets.items():
+                        ref = parse_geo_id(gid)
+                        if not ref:
+                            continue
+                        geo = self.body_geometry(ref[1], cache, t0)
+                        g = geo and build_geo(ref, gid, geo)
+                        if g:
+                            g.target = mark
+                            geos.append(g)
+                    if viewport is None or have_sketch != bool(sk):
+                        ui = self.ctl.call("ui.inspect")
+                        if ui.get("ok"):
+                            viewport = ui["result"].get("viewport")
+                        have_sketch = bool(sk)
+                    if sk:
+                        # the moment a sketch becomes fully constrained: celebrate
+                        state = (sk.get("id"), sk.get("dof"))
+                        if (last_dof and last_dof[0] == state[0] and last_dof[1]
+                                and state[1] == 0):
+                            self.celebrate.emit(sk.get("name") or "")
+                        last_dof = state
+                        self.status.emit(f"{sk.get('name')}: 線 {len(sk.get('curves', []))} 本")
+                    else:
+                        self.status.emit("スケッチの編集中ではありません")
+                if labels or geos:
+                    pts = []
+                    for lb in labels:
+                        pts.append(lb.world)
+                        if lb.kind == "curve":
+                            pts.append(lb.dir_a)
+                            pts.append(lb.dir_b)
+                    for g in geos:
+                        pts.append(g.world)
+                        for line in g.lines:
+                            pts.extend(line)
+                    # the app answers a limited number of points per call
+                    scr = []
+                    for k in range(0, len(pts), 500):
+                        r = self.ctl.call("ui.worldToScreen", {"points": pts[k:k + 500]})
+                        if not r.get("ok") or len(r["result"]) != len(pts[k:k + 500]):
+                            scr = None
+                            break
+                        scr.extend(r["result"])
+                    if scr is not None:
+                        self.frame.emit((labels, scr, viewport, geos))
+                else:
+                    self.frame.emit(None)
+                    time.sleep(SKETCH_EVERY)
+                    continue
+            except (OSError, ConnectionError, ValueError) as e:
+                self.ctl.close()
+                labels, geos, viewport = [], [], None
+                cache.clear()
+                self.frame.emit(None)
+                self.status.emit(f"SolidCraft に接続できません: {e}")
+                time.sleep(2)
+                continue
+            dt = time.time() - t0
+            time.sleep(max(0.0, 1.0 / PROJECT_HZ - dt))
+
+
+# ---------------------------------------------------------------- window tracking
+
+
+def solidcraft_windows():
+    """(main hwnd, [other visible top-level hwnds of the app])."""
+    try:
+        pid = int(open(os.path.join(CONTROL_DIR, "current.pid")).read().strip())
+    except (OSError, ValueError):
+        return None, []
+    found = []
+
+    @ctypes.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+    def cb(h, _):
+        p = W.DWORD()
+        user32.GetWindowThreadProcessId(h, ctypes.byref(p))
+        if p.value == pid and user32.IsWindowVisible(h):
+            r = W.RECT()
+            user32.GetClientRect(h, ctypes.byref(r))
+            if r.right > 0 and r.bottom > 0:
+                found.append((r.right * r.bottom, h))
+        return True
+
+    user32.EnumWindows(cb, 0)
+    if not found:
+        return None, []
+    found.sort(reverse=True)
+    return found[0][1], [h for _, h in found[1:]]
+
+
+def client_rect_on_screen(h):
+    r = W.RECT()
+    user32.GetClientRect(h, ctypes.byref(r))
+    pt = W.POINT(0, 0)
+    user32.ClientToScreen(h, ctypes.byref(pt))
+    return QRect(pt.x, pt.y, r.right, r.bottom)
+
+
+def window_rect(h):
+    r = W.RECT()
+    user32.GetWindowRect(h, ctypes.byref(r))
+    return QRect(r.left, r.top, r.right - r.left, r.bottom - r.top)
+
+
+def app_is_foreground(main, others):
+    if os.environ.get("SC_OVERLAY_ALWAYS"):
+        return True
+    fg = user32.GetForegroundWindow()
+    if not fg:
+        return False
+    p_fg, p_main = W.DWORD(), W.DWORD()
+    user32.GetWindowThreadProcessId(fg, ctypes.byref(p_fg))
+    user32.GetWindowThreadProcessId(main, ctypes.byref(p_main))
+    if p_fg.value == p_main.value:
+        return True
+    # our own overlay or tray menu
+    return p_fg.value == os.getpid()
+
+
+# ---------------------------------------------------------------- overlay
+
+
+COL = {
+    "curve": QColor(255, 255, 255),
+    "construction": QColor(255, 170, 60),
+    "fixed": QColor(200, 150, 255),
+    "point": QColor(150, 220, 255),
+    "bg": QColor(20, 22, 28, 190),
+    "sel_bg": QColor(255, 215, 0, 235),
+    "sel_fg": QColor(0, 0, 0),
+    "free": QColor(110, 200, 255),
+}
+
+
+class Overlay(QWidget):
+    def __init__(self):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+                         | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.show_labels = True
+        self.show_points = True
+        self.data = None
+        self.client = QRect()
+        self.clip = QRegion()
+        self.f_curve = QFont("Cascadia Mono", 10, QFont.Bold)
+        self.f_cons = QFont("Cascadia Mono", 10, QFont.Bold)
+        self.f_cons.setItalic(True)
+        self.f_point = QFont("Cascadia Mono", 8)
+        self.timer = QTimer(self, interval=100, timeout=self.track)
+        self.timer.start()
+        self.party = None            # (start time, sketch name, confetti)
+        self.party_timer = QTimer(self, interval=33, timeout=self.update)
+
+    def on_frame(self, data):
+        self.data = data
+        self.update()
+
+    PARTY_SECONDS = 3.5
+
+    def on_celebrate(self, name):
+        import random
+        cols = [QColor(255, 80, 200), QColor(255, 210, 0), QColor(40, 200, 255),
+                QColor(80, 220, 120), QColor(255, 140, 0), QColor(170, 110, 255)]
+        bits = [(random.random(), random.uniform(-0.3, 0), random.uniform(0.25, 0.6),
+                 random.uniform(-0.08, 0.08), random.uniform(0, 6.28), random.choice(cols))
+                for _ in range(140)]
+        self.party = (time.time(), name, bits)
+        self.party_timer.start()
+
+    def draw_party(self, p, view):
+        t0, name, bits = self.party
+        t = time.time() - t0
+        if t > self.PARTY_SECONDS:
+            self.party = None
+            self.party_timer.stop()
+            return
+        fade = min(1.0, (self.PARTY_SECONDS - t) / 0.8)
+        p.save()
+        for x, y0, vy, vx, spin, col in bits:
+            x_px = view.left() + (x + vx * t) * view.width()
+            y_px = view.top() + (y0 + vy * t) * view.height()
+            c = QColor(col)
+            c.setAlphaF(fade)
+            p.save()
+            p.translate(x_px, y_px)
+            p.rotate(math.degrees(spin + t * 8))
+            p.setPen(Qt.NoPen)
+            p.setBrush(c)
+            p.drawRect(QRectF(-4, -2, 8, 4))
+            p.restore()
+        # the banner pops in, then settles
+        scale = 1.0 + 0.25 * max(0.0, 1 - t * 4)
+        text = f"🎉 完全拘束！ {name} 🎉"
+        f = QFont("Yu Gothic UI", int(26 * scale), QFont.Bold)
+        fm = QFontMetrics(f)
+        w, h = fm.horizontalAdvance(text) + 48, fm.height() + 24
+        box = QRectF(view.center().x() - w / 2, view.top() + view.height() * 0.2, w, h)
+        bg = QColor(30, 160, 90)
+        bg.setAlphaF(0.92 * fade)
+        p.setPen(Qt.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(box, 14, 14)
+        fg = QColor(255, 255, 255)
+        fg.setAlphaF(fade)
+        p.setPen(fg)
+        p.setFont(f)
+        p.drawText(box, Qt.AlignCenter, text)
+        p.restore()
+
+    def track(self):
+        main, others = solidcraft_windows()
+        visible = (self.show_labels and main is not None and self.data is not None
+                   and not user32.IsIconic(main) and app_is_foreground(main, others))
+        if not visible:
+            if self.isVisible():
+                self.hide()
+            return
+        client = client_rect_on_screen(main)
+        if client != self.client:
+            self.client = client
+            self.setGeometry(client)
+        # leave the app's floating panels (dialogs, browser) uncovered
+        region = QRegion(QRect(0, 0, client.width(), client.height()))
+        for h in others:
+            region = region.subtracted(QRegion(window_rect(h).translated(-client.x(), -client.y())))
+        self.clip = region
+        if not self.isVisible():
+            self.show()
+        self.update()
+
+    @staticmethod
+    def edge_arrow(p, view, inner, pos, col, text):
+        """An arrow on the view's edge pointing at an id that is off screen."""
+        c = view.center()
+        dx, dy = pos[0] - c.x(), pos[1] - c.y()
+        n = math.hypot(dx, dy) or 1.0
+        ux, uy = dx / n, dy / n
+        # walk from the centre to the inner rectangle's border
+        ts = []
+        if ux:
+            ts.append(((inner.right() if ux > 0 else inner.left()) - c.x()) / ux)
+        if uy:
+            ts.append(((inner.bottom() if uy > 0 else inner.top()) - c.y()) / uy)
+        t = min(t for t in ts if t > 0)
+        tip = (c.x() + ux * t, c.y() + uy * t)
+        size = 18
+        left = (tip[0] - ux * size - uy * size * 0.6, tip[1] - uy * size + ux * size * 0.6)
+        right = (tip[0] - ux * size + uy * size * 0.6, tip[1] - uy * size - ux * size * 0.6)
+        from PySide6.QtCore import QPointF
+        from PySide6.QtGui import QPolygonF
+        p.setPen(Qt.NoPen)
+        p.setBrush(col)
+        p.drawPolygon(QPolygonF([QPointF(*tip), QPointF(*left), QPointF(*right)]))
+        f = QFont("Cascadia Mono", 10, QFont.Bold)
+        fm = QFontMetrics(f)
+        w, h = fm.horizontalAdvance(text) + 10, fm.height() + 2
+        bx = tip[0] - ux * (size + 6) - w / 2 - ux * w / 2
+        by = tip[1] - uy * (size + 6) - h / 2 - uy * h / 2
+        box = QRectF(bx, by, w, h)
+        p.drawRoundedRect(box, 3, 3)
+        p.setFont(f)
+        p.setPen(Qt.white)
+        p.drawText(box, Qt.AlignCenter, text)
+
+    def paintEvent(self, _):
+        if not self.data:
+            return
+        labels, scr, vp, geos = self.data
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        region = self.clip
+        if vp:
+            region = region.intersected(QRegion(QRect(int(vp[0]), int(vp[1]), int(vp[2]), int(vp[3]))))
+        p.setClipRegion(region)
+
+        placed = []
+        items = []
+        i = 0
+        for lb in labels:
+            pos = scr[i]
+            i += 1
+            a = b = None
+            if lb.kind == "curve":
+                a, b = scr[i], scr[i + 1]
+                i += 2
+            if pos is None:
+                continue
+            if lb.kind == "point" and not self.show_points and not lb.target:
+                continue
+            items.append((lb, pos, a, b))
+        geo_items = []                   # (geo, label pos, [screen polylines])
+        for g in geos:
+            pos = scr[i]
+            i += 1
+            polys = []
+            for line in g.lines:
+                pl = scr[i:i + len(line)]
+                i += len(line)
+                if all(q is not None for q in pl):
+                    polys.append(pl)
+            geo_items.append((g, pos, polys))
+        # pointed-at first, then selected, then curves, then points
+        items.sort(key=lambda t: (t[0].target is None, not t[0].selected, t[0].kind != "curve"))
+
+        # "ここやで": pulsing marks under everything else
+        view = QRectF(*vp) if vp else QRectF(self.rect())
+        inner = view.adjusted(24, 24, -24, -24)
+        pulse = 0.5 + 0.5 * math.sin(time.time() * 6)
+        note_at = {}                     # mark index -> screen point of its first id
+        # marks whose id the person has just selected: "それそれ！"
+        found = {lb.target["_i"] for lb, *_ in items if lb.target is not None and lb.selected}
+        for lb, pos, a, b in items:
+            if lb.target is None:
+                continue
+            col = mark_color(lb.target)
+            inside = inner.contains(pos[0], pos[1])
+            if not inside:
+                self.edge_arrow(p, view, inner, pos, col, lb.text)
+                continue
+            note_at.setdefault(lb.target["_i"], (pos, lb.target))
+            glow = QColor(col.red(), col.green(), col.blue(), int(90 + 120 * pulse))
+            if lb.kind == "curve" and lb.text.startswith("l") and a and b:
+                p.setPen(QPen(glow, 9 + 4 * pulse, Qt.SolidLine, Qt.RoundCap))
+                p.drawLine(int(a[0]), int(a[1]), int(b[0]), int(b[1]))
+            else:
+                p.setPen(QPen(glow, 4))
+                p.setBrush(Qt.NoBrush)
+                r = 14 + 8 * pulse
+                p.drawEllipse(int(pos[0] - r), int(pos[1] - r), int(2 * r), int(2 * r))
+        from PySide6.QtCore import QPointF
+        from PySide6.QtGui import QPainterPath
+        for g, pos, polys in geo_items:
+            col = mark_color(g.target)
+            width = {"body": 3, "face": 6, "edge": 7}[g.kind] + 3 * pulse
+            glow = QColor(col.red(), col.green(), col.blue(), int(110 + 120 * pulse))
+            p.setPen(QPen(glow, width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.setBrush(Qt.NoBrush)
+            for pl in polys:
+                path = QPainterPath(QPointF(*pl[0]))
+                for q in pl[1:]:
+                    path.lineTo(QPointF(*q))
+                p.drawPath(path)
+            if pos is None:
+                continue
+            if not inner.contains(pos[0], pos[1]):
+                self.edge_arrow(p, view, inner, pos, col, g.text)
+                continue
+            if g.kind == "face":
+                r = 10 + 6 * pulse
+                p.setPen(QPen(glow, 4))
+                p.drawEllipse(QPointF(*pos), r, r)
+            note_at.setdefault(g.target["_i"], (pos, g.target))
+            f = QFont("Cascadia Mono", 10, QFont.Bold)
+            fm = QFontMetrics(f)
+            w, h = fm.horizontalAdvance(g.text) + 10, fm.height() + 2
+            box = QRectF(pos[0] + 12, pos[1] + 8, w, h)
+            p.setPen(Qt.NoPen)
+            p.setBrush(col)
+            p.drawRoundedRect(box, 3, 3)
+            p.setFont(f)
+            p.setPen(Qt.white)
+            p.drawText(box, Qt.AlignCenter, g.text)
+        for k, (pos, mark) in enumerate(note_at.values()):
+            note = "それそれ！" if mark["_i"] in found else mark.get("note")
+            if not note:
+                continue
+            col = mark_color(mark)
+            f = QFont("Yu Gothic UI", 12, QFont.Bold)
+            fm = QFontMetrics(f)
+            w, h = fm.horizontalAdvance(note) + 20, fm.height() + 10
+            box = QRectF(pos[0] + 30, pos[1] - 60 - h - 8 * k, w, h)
+            if box.right() > view.right() - 8:
+                box.moveRight(pos[0] - 30)
+            if box.top() < view.top() + 8:
+                box.moveTop(pos[1] + 60)
+            p.setPen(QPen(col, 2))
+            p.drawLine(int(pos[0]), int(pos[1]), int(box.center().x()), int(box.center().y()))
+            p.setPen(Qt.NoPen)
+            p.setBrush(col)
+            p.drawRoundedRect(box, 6, 6)
+            p.setPen(Qt.white)
+            p.setFont(f)
+            p.drawText(box, Qt.AlignCenter, note)
+
+        for lb, pos, a, b in items:
+            font = self.f_point if lb.kind == "point" else (self.f_cons if lb.construction else self.f_curve)
+            fm = QFontMetrics(font)
+            tw, th = fm.horizontalAdvance(lb.text) + 8, fm.height() + 2
+            x, y = pos
+            cands = []
+            if lb.kind == "curve" and a and b:
+                dx, dy = b[0] - a[0], b[1] - a[1]
+                n = math.hypot(dx, dy) or 1.0
+                nx, ny = -dy / n, dx / n      # normal in screen space
+                tx, ty = dx / n, dy / n
+                for off, along in ((12, 0), (-12, 0), (22, 0), (-22, 0), (12, 18), (12, -18),
+                                   (-12, 18), (-12, -18), (34, 0), (-34, 0)):
+                    cx = x + nx * (off + (tw / 2) * abs(nx) * (1 if off > 0 else -1) * 0.6) + tx * along
+                    cy = y + ny * (off + (th / 2) * abs(ny) * (1 if off > 0 else -1) * 0.6) + ty * along
+                    cands.append(QRectF(cx - tw / 2, cy - th / 2, tw, th))
+            else:
+                for ox, oy in ((6, -th - 2), (6, 2), (-tw - 6, -th - 2), (-tw - 6, 2)):
+                    cands.append(QRectF(x + ox, y + oy, tw, th))
+            rect = None
+            for c in cands:
+                if not any(c.intersects(o) for o in placed):
+                    rect = c
+                    break
+            if rect is None:
+                if lb.kind == "point" and not lb.selected:
+                    continue           # crowded: drop point labels
+                rect = cands[0]
+            placed.append(rect.adjusted(-1, -1, 1, 1))
+
+            if lb.target is not None:
+                bg, fg = mark_color(lb.target), QColor(255, 255, 255)
+            elif lb.selected:
+                bg, fg = COL["sel_bg"], COL["sel_fg"]
+            else:
+                bg = COL["bg"]
+                if lb.kind == "point":
+                    fg = COL["point"]
+                elif lb.construction:
+                    fg = COL["construction"]
+                elif lb.fixed:
+                    fg = COL["fixed"]
+                else:
+                    fg = COL["curve"]
+            # leader to the anchor when the label moved away
+            if lb.kind == "curve":
+                p.setPen(QPen(QColor(fg.red(), fg.green(), fg.blue(), 120), 1))
+                p.drawLine(int(x), int(y), int(rect.center().x()), int(rect.center().y()))
+            p.setPen(Qt.NoPen)
+            p.setBrush(bg)
+            p.drawRoundedRect(rect, 3, 3)
+            if lb.construction and not lb.selected:
+                p.setPen(QPen(COL["construction"], 1, Qt.DashLine))
+                p.setBrush(Qt.NoBrush)
+                p.drawRoundedRect(rect, 3, 3)
+            if lb.free and lb.kind == "curve" and not lb.selected:
+                # small dot: this curve is not fully constrained yet
+                p.setPen(Qt.NoPen)
+                p.setBrush(COL["free"])
+                p.drawEllipse(rect.topRight() + QRectF(-3, -1, 5, 5).topLeft(), 2.5, 2.5)
+            p.setFont(font)
+            p.setPen(fg)
+            p.drawText(rect, Qt.AlignCenter, lb.text)
+            if lb.kind == "point":
+                p.setPen(Qt.NoPen)
+                p.setBrush(fg)
+                p.drawEllipse(int(x) - 2, int(y) - 2, 4, 4)
+        if self.party:
+            self.draw_party(p, view)
+        p.end()
+
+
+# ---------------------------------------------------------------- hotkeys
+
+
+class Hotkeys(QObject):
+    pressed = Signal(int)
+
+    def run(self):
+        MOD = 0x0001 | 0x0002 | 0x4000  # Alt | Ctrl | NoRepeat
+        keys = {1: ord("L"), 2: ord("P"), 3: ord("Q")}
+        for i, vk in keys.items():
+            user32.RegisterHotKey(None, i, MOD, vk)
+        msg = W.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == 0x0312:  # WM_HOTKEY
+                self.pressed.emit(msg.wParam)
+
+
+# ---------------------------------------------------------------- main
+
+
+def tray_icon():
+    pm = QPixmap(32, 32)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setBrush(QColor(40, 120, 220))
+    p.setPen(Qt.NoPen)
+    p.drawRoundedRect(0, 0, 32, 32, 6, 6)
+    p.setPen(Qt.white)
+    p.setFont(QFont("Cascadia Mono", 14, QFont.Bold))
+    p.drawText(pm.rect(), Qt.AlignCenter, "ID")
+    p.end()
+    return QIcon(pm)
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    ov = Overlay()
+
+    poller = Poller()
+    poller.frame.connect(ov.on_frame)
+    poller.celebrate.connect(ov.on_celebrate)
+    threading.Thread(target=poller.run, daemon=True).start()
+
+    tray = QSystemTrayIcon(tray_icon())
+    tray.setToolTip("SolidCraft ID 表示")
+    menu = QMenu()
+    a_lab = QAction("ID を表示  (Ctrl+Alt+L)", checkable=True, checked=True)
+    a_pts = QAction("点の ID を表示  (Ctrl+Alt+P)", checkable=True, checked=True)
+    a_stat = QAction("…", enabled=False)
+    a_quit = QAction("終了  (Ctrl+Alt+Q)")
+    for a in (a_lab, a_pts):
+        menu.addAction(a)
+    if os.environ.get("SC_OVERLAY_PARTY_TEST"):
+        QTimer.singleShot(2500, lambda: ov.on_celebrate("テスト"))
+    a_party = QAction("お祝いを試す")
+    a_party.triggered.connect(lambda: ov.on_celebrate("テスト"))
+    menu.addAction(a_party)
+    menu.addSeparator()
+    menu.addAction(a_stat)
+    menu.addAction(a_quit)
+    tray.setContextMenu(menu)
+    tray.show()
+
+    def set_labels(v):
+        ov.show_labels = v
+        a_lab.setChecked(v)
+        ov.track()
+
+    def set_points(v):
+        ov.show_points = v
+        a_pts.setChecked(v)
+        ov.update()
+
+    a_lab.toggled.connect(set_labels)
+    a_pts.toggled.connect(set_points)
+    a_quit.triggered.connect(app.quit)
+    poller.status.connect(a_stat.setText)
+
+    hk = Hotkeys()
+
+    def on_hot(i):
+        if i == 1:
+            set_labels(not ov.show_labels)
+        elif i == 2:
+            set_points(not ov.show_points)
+        elif i == 3:
+            app.quit()
+
+    hk.pressed.connect(on_hot)
+    threading.Thread(target=hk.run, daemon=True).start()
+
+    rc = app.exec()
+    poller.running = False
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()
