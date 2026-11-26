@@ -73,7 +73,7 @@ def main():
                          "in place of 部分的にそう (as many as you like)")
     ap.add_argument("--expect", metavar="TYPE",
                     help="the constraint this mark asks for: horizontal, vertical, parallel, "
-                         "perpendicular, coincident, tangent, equal, midpoint, dimension or any; "
+                         "perpendicular, coincident, tangent, equal, midpoint, dimension, constrained (every id fully constrained) or any; "
                          "for feature: ids suppress, unsuppress, delete or roll. "
                          "Once the sketch has one tying all the ids, the bubble turns into "
                          "できた！✓ and the mark goes away; --wait prints done")

@@ -612,6 +612,7 @@ def constraint_refs(c, curves, points):
 
 # words in a bubble that name a constraint, for marks given without --expect
 NOTE_WORDS = [
+    ("constrained", ("未拘束", "拘束されていない", "拘束されてない", "拘束が残", "自由度")),
     ("perpendicular", ("直交", "垂直に交わ", "直角")),
     ("parallel", ("平行",)),
     ("horizontal", ("水平",)),
@@ -644,6 +645,11 @@ def expectation_met(mark, sk):
     types = EXPECT_ALIASES.get(want, {want})
     ids = set(mark.get("ids") or [])
     curves, points = sk.get("curves", []), sk.get("points", [])
+    if want == "constrained":
+        # "未拘束ですよー": done once every id is fully constrained
+        by_id = {e["id"]: e for e in curves + points}
+        return bool(ids) and all(i in by_id and by_id[i].get("fully_constrained")
+                                 for i in ids)
     for c in sk.get("constraints", []):
         if want != "any" and c.get("type") not in types:
             continue
