@@ -407,7 +407,7 @@ class Poller(QObject):
         return geo
 
     def run(self):
-        labels, geos, last_sketch = [], [], 0.0
+        labels, geos, feats, last_sketch = [], [], [], 0.0
         viewport, have_sketch = None, None
         cache, revision, party = {}, None, PartyJudge()
         while self.running:
@@ -418,7 +418,7 @@ class Poller(QObject):
                     # ask whether a sketch is open first: a failing sketch.inspect
                     # would show an error toast in the app
                     doc = self.ctl.call("document.inspect", {
-                        "measure": False, "sketches": False, "timeline": False,
+                        "measure": False, "sketches": False, "timeline": "summary",
                         "bodies": False, "joints": False})
                     d = doc.get("result") or {}
                     if d.get("revision") != revision:
@@ -453,6 +453,19 @@ class Poller(QObject):
                         if g:
                             g.target = mark
                             geos.append(g)
+                    # the history bar: feature marks, and a badge on every suppressed feature
+                    timeline = d.get("timeline") or []
+                    fmarks = {fid: m for fid, m in targets.items() if fid.startswith("feature:")}
+                    feats = []
+                    if fmarks or any(f.get("suppressed") for f in timeline):
+                        for m in {id(m): m for m in fmarks.values()}.values():
+                            if (not m.get("done") and not m.get("ask")
+                                    and feature_expect_met(m, timeline)):
+                                record_done(m.get("key"))
+                                m["done"] = True
+                        hs = self.ctl.call("ui.handles")
+                        feats = build_feats(fmarks, timeline,
+                                            hs.get("result") if hs.get("ok") else [])
                     if viewport is None or have_sketch != bool(sk):
                         ui = self.ctl.call("ui.inspect")
                         if ui.get("ok"):
@@ -464,7 +477,7 @@ class Poller(QObject):
                         self.status.emit(f"{sk.get('name')}: 線 {len(sk.get('curves', []))} 本")
                     else:
                         self.status.emit("スケッチの編集中ではありません")
-                if labels or geos:
+                if labels or geos or feats:
                     pts = []
                     for lb in labels:
                         pts.append(lb.world)
@@ -477,14 +490,14 @@ class Poller(QObject):
                             pts.extend(line)
                     # the app answers a limited number of points per call
                     scr = []
-                    for k in range(0, len(pts), 500):
+                    for k in range(0, len(pts), 500) if pts else ():
                         r = self.ctl.call("ui.worldToScreen", {"points": pts[k:k + 500]})
                         if not r.get("ok") or len(r["result"]) != len(pts[k:k + 500]):
                             scr = None
                             break
                         scr.extend(r["result"])
                     if scr is not None:
-                        self.frame.emit((labels, scr, viewport, geos))
+                        self.frame.emit((labels, scr, viewport, geos, feats))
                 else:
                     self.frame.emit(None)
                     time.sleep(SKETCH_EVERY)
@@ -637,6 +650,101 @@ def expectation_met(mark, sk):
         if ids <= constraint_refs(c, curves, points):
             return True
     return False
+
+
+# ---------------------------------------------------------------- history bar (features)
+
+FEATURE_WORDS = [
+    ("unsuppress", ("抑制を外", "抑制解除", "抑制を解除", "解除")),
+    ("suppress", ("抑制",)),
+    ("delete", ("削除",)),
+    ("roll", ("ロールバック", "マーカー", "巻き戻")),
+]
+
+
+def guess_feature_expect(note):
+    if not note or "？" in note or "?" in note:
+        return None
+    for kind, words in FEATURE_WORDS:
+        if any(w in note for w in words):
+            return kind
+    return None
+
+
+def find_feature(which, timeline):
+    """feature:8 (its id) or feature:PinBevel (its name) -> its timeline entry."""
+    for f in timeline:
+        if (which.isdigit() and f.get("id") == int(which)) or f.get("name") == which:
+            return f
+    return None
+
+
+def feature_expect_met(mark, timeline):
+    """suppress / unsuppress / delete / roll, for every feature: id of the mark."""
+    want = mark.get("expect") or guess_feature_expect(mark.get("note"))
+    ids = [i[len("feature:"):] for i in mark.get("ids") or [] if i.startswith("feature:")]
+    if want not in ("suppress", "unsuppress", "delete", "roll") or not ids:
+        return False
+    for which in ids:
+        f = find_feature(which, timeline)
+        if want == "delete":
+            ok = f is None
+        elif f is None:
+            return False
+        elif want == "suppress":
+            ok = bool(f.get("suppressed"))
+        elif want == "unsuppress":
+            ok = not f.get("suppressed")
+        else:   # roll: the marker sits right after this feature
+            k = timeline.index(f)
+            ok = (not f.get("rolled_back")
+                  and (k + 1 == len(timeline) or bool(timeline[k + 1].get("rolled_back"))))
+        if not ok:
+            return False
+    return True
+
+
+class Feat:
+    """A history-bar icon: pointed at by a mark, or just suppressed (a badge)."""
+    __slots__ = ("text", "pos", "target", "suppressed", "side")
+
+    def __init__(self, text, pos, target, suppressed, side=0):
+        self.text, self.pos, self.target, self.suppressed = text, pos, target, suppressed
+        self.side = side          # -1 / +1: off the bar to the left / right
+
+
+def build_feats(fmarks, timeline, handles):
+    hpos = {h["name"]: (h["x"], h["y"]) for h in handles or [] if "name" in h}
+    left = hpos.get("history:last", (0, 0))[0] + 22
+    right = hpos.get("history:timeline-view", (1e9, 0))[0] - 22
+    shown = [k for k, f in enumerate(timeline) if f"timeline:{f.get('name')}" in hpos]
+    bar_y = next((y for n, (x, y) in hpos.items() if n.startswith("timeline:")), None)
+
+    def place(f):
+        p = hpos.get(f"timeline:{f.get('name')}")
+        if p and left <= p[0] <= right:
+            return p, 0
+        k = timeline.index(f)
+        if p:
+            side = -1 if p[0] < left else 1
+        else:
+            side = -1 if shown and k < shown[0] else 1
+        return (left if side < 0 else right, p[1] if p else bar_y), side
+
+    feats, marked = [], set()
+    for fid, mark in fmarks.items():
+        f = find_feature(fid[len("feature:"):], timeline)
+        if f is None or bar_y is None:
+            continue
+        pos, side = place(f)
+        feats.append(Feat(f.get("name", fid), pos, mark, bool(f.get("suppressed")), side))
+        marked.add(f.get("id"))
+    for f in timeline:
+        if f.get("suppressed") and f.get("id") not in marked and bar_y is not None:
+            pos, side = place(f)
+            if side == 0:
+                feats.append(Feat(f.get("name", ""), pos, None, True))
+    return feats
 
 
 DONE_SECONDS = 4.0     # how long "できた！" stays before the mark goes away
@@ -793,7 +901,7 @@ class Overlay(QWidget):
             for lb in self.data[0]:
                 if lb.target is not None and lb.target.get("key") == key:
                     lb.target["answer"] = answer
-            for g in self.data[3]:
+            for g in list(self.data[3]) + list(self.data[4]):
                 if g.target is not None and g.target.get("key") == key:
                     g.target["answer"] = answer
         self.update()
@@ -919,10 +1027,62 @@ class Overlay(QWidget):
         p.setPen(Qt.white)
         p.drawText(box, Qt.AlignCenter, text)
 
+    SUPPRESSED = QColor(255, 140, 0)     # orange: never paired with green or red
+
+    def draw_feat(self, p, ft, pulse, note_at):
+        """A history-bar icon: a suppressed badge, and for a mark a pulsing frame
+        with the feature's name, or an arrow at the bar's end when it's off the bar."""
+        from PySide6.QtCore import QPointF
+        from PySide6.QtGui import QPolygonF
+        x, y = ft.pos
+        if ft.suppressed:
+            # a small orange badge with a slash above the icon
+            p.setPen(Qt.NoPen)
+            p.setBrush(self.SUPPRESSED)
+            p.drawEllipse(QPointF(x + 10, y - 12), 6, 6)
+            p.setPen(QPen(Qt.white, 2))
+            p.drawLine(QPointF(x + 7, y - 9), QPointF(x + 13, y - 15))
+        if ft.target is None:
+            return
+        col = mark_color(ft.target)
+        f = QFont("Cascadia Mono", 10, QFont.Bold)
+        fm = QFontMetrics(f)
+        text = ft.text + ("（抑制中）" if ft.suppressed else "")
+        if ft.target.get("done"):
+            text = ft.text
+        w, h = fm.horizontalAdvance(text) + 12, fm.height() + 4
+        if ft.side:
+            # off the bar: an arrow at its end, pointing the way to scroll
+            tip = QPointF(x + 14 * ft.side, y)
+            base = x - 2 * ft.side
+            p.setPen(Qt.NoPen)
+            p.setBrush(col)
+            p.drawPolygon(QPolygonF([tip, QPointF(base, y - 10), QPointF(base, y + 10)]))
+            box = QRectF(x - (w + 4 if ft.side > 0 else -4), y - 24 - h, w, h)
+            p.drawRoundedRect(box, 4, 4)
+            p.setFont(f)
+            p.setPen(Qt.white)
+            p.drawText(box, Qt.AlignCenter, text)
+            note_at.setdefault(ft.target["_i"], ((box.center().x(), box.top()), ft.target))
+            return
+        glow = QColor(col.red(), col.green(), col.blue(), int(120 + 120 * pulse))
+        r = 17 + 3 * pulse
+        p.setPen(QPen(glow, 3 + 2 * pulse))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(QRectF(x - r, y - r, 2 * r, 2 * r), 6, 6)
+        box = QRectF(x - w / 2, y - r - 8 - h, w, h)
+        p.setPen(Qt.NoPen)
+        p.setBrush(col)
+        p.drawRoundedRect(box, 4, 4)
+        p.setFont(f)
+        p.setPen(Qt.white)
+        p.drawText(box, Qt.AlignCenter, text)
+        note_at.setdefault(ft.target["_i"], ((x, box.top()), ft.target))
+
     def paintEvent(self, _):
         if not self.data:
             return
-        labels, scr, vp, geos = self.data
+        labels, scr, vp, geos, feats = self.data
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         region = self.clip
@@ -1017,6 +1177,11 @@ class Overlay(QWidget):
             p.setFont(f)
             p.setPen(Qt.white)
             p.drawText(box, Qt.AlignCenter, g.text)
+
+        # the history bar sits below the 3D view: draw it with the panels-only clip
+        p.setClipRegion(self.clip)
+        for ft in feats:
+            self.draw_feat(p, ft, pulse, note_at)
         ask = None
         for k, (pos, mark) in enumerate(note_at.values()):
             asking = bool(mark.get("ask")) and not mark.get("answer") and ask is None
@@ -1039,7 +1204,7 @@ class Overlay(QWidget):
                 aw, ah = AskPanel.measure(choices)
                 w = max(w, aw + 16)
                 h += ah + 8
-            box = QRectF(pos[0] + 30, pos[1] - 60 - h - 8 * k, w, h)
+            box = QRectF(pos[0] + 30, pos[1] - 60 - h - (h + 8) * k, w, h)
             if box.right() > view.right() - 8:
                 box.moveRight(pos[0] - 30)
             if box.top() < view.top() + 8:

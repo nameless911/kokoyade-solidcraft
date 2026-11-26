@@ -100,6 +100,21 @@ python sc_point.py l11 l12 --note "この2本を平行に" --expect parallel --w
 - `--wait` を付けると、できた時点で `done` を表示して終わります。
 - `--expect` がない印でも、吹き出しの文に「一致」「水平」「垂直」「平行」「長さ」「mm」などがあれば、その種類として判別します。「？」で終わる質問は、判別しません。
 
+### 履歴（タイムライン）のアイコンを指す
+
+画面下の履歴のアイコンも、フィーチャーの名前か ID で指せます。
+
+```powershell
+python sc_point.py feature:PinBevel --note "ここを右クリックして、抑制" --color blue --expect suppress --wait 300
+python sc_point.py feature:8 --note "このフィーチャーです"
+```
+
+- 指したアイコンは枠で光り、上に名前の札と吹き出しが出ます。
+- 履歴のバーに入りきらないフィーチャーは、バーの端に矢印と名前を出します。
+- 抑制されているフィーチャーには、指していなくても、アイコンの右上にオレンジの斜線の印を付けます。
+- `--expect` には、`suppress`（抑制された）、`unsuppress`（抑制が外れた）、`delete`（削除された）、`roll`（履歴のマーカーがその直後に来た）が使えます。
+- 位置は、制御ポートの `ui.handles`（`timeline:<名前>`）から読みます。
+
 中身は `%LOCALAPPDATA%\sc_id_overlay\highlight.json` に書かれます。形式は `{"marks": [{"key", "ids", "note", "color", "sketch"?, "until"?}]}` で、直接書いても動きます。
 
 ## 制約
