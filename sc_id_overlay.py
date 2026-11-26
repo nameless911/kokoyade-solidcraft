@@ -44,6 +44,120 @@ NAMED_COLORS = {
 }
 
 
+# ---------------------------------------------------------------- bubble layout
+
+PRIORITY_BY_COLOR = {"red": 4, "blue": 3, "pink": 3, "purple": 2, "green": 2, "orange": 1}
+
+
+def bubble_priority(mark, asking):
+    """Red (now) and blue (next) are placed first and drawn on top; orange
+    (still free) gives way to them."""
+    p = PRIORITY_BY_COLOR.get(mark.get("color") or "pink", 2)
+    return p + (1.5 if asking else 0)
+
+
+def _orient(a, b, c):
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+
+def segments_cross(p1, p2, p3, p4):
+    """Proper crossing of two segments (touching at an end doesn't count)."""
+    d1, d2 = _orient(p3, p4, p1), _orient(p3, p4, p2)
+    d3, d4 = _orient(p1, p2, p3), _orient(p1, p2, p4)
+    return ((d1 > 0) != (d2 > 0)) and ((d3 > 0) != (d4 > 0)) and 0 not in (d1, d2, d3, d4)
+
+
+def segment_hits_rect(a, b, r):
+    """Whether segment a-b passes through rectangle r (shrunk a little)."""
+    r = r.adjusted(2, 2, -2, -2)
+    if r.contains(a[0], a[1]) or r.contains(b[0], b[1]):
+        return True
+    corners = [(r.left(), r.top()), (r.right(), r.top()), (r.right(), r.bottom()), (r.left(), r.bottom())]
+    return any(segments_cross(a, b, corners[i], corners[(i + 1) % 4]) for i in range(4))
+
+
+def leader_end(anchor, box):
+    """The point of the box's border nearest the anchor: where its line ends."""
+    x = min(max(anchor[0], box.left()), box.right())
+    y = min(max(anchor[1], box.top()), box.bottom())
+    if box.contains(anchor[0], anchor[1]):
+        return (box.center().x(), box.bottom())
+    return (x, y)
+
+
+DIRECTIONS = [(1, -1), (-1, -1), (0, -1), (1, 1), (-1, 1), (0, 1), (1, 0), (-1, 0)]
+DISTANCES = (55, 95, 145, 210)
+PLACE_FILTER = {"top": lambda dx, dy: dy < 0, "bottom": lambda dx, dy: dy > 0,
+                "left": lambda dx, dy: dx < 0, "right": lambda dx, dy: dx > 0}
+
+
+def bubble_candidates(r, view):
+    ax, ay = r["anchor"]
+    w, h = r["w"], r["h"]
+    keep = PLACE_FILTER.get(r.get("place"), lambda dx, dy: True)
+    out = []
+    for d in DISTANCES:
+        for dx, dy in DIRECTIONS:
+            if not keep(dx, dy):
+                continue
+            x = ax + dx * d - (w if dx < 0 else 0 if dx > 0 else w / 2)
+            y = ay + dy * d * 0.6 - (h if dy < 0 else 0 if dy > 0 else h / 2)
+            out.append(((d, dx, dy), QRectF(x, y, w, h)))
+    return out
+
+
+def layout_bubbles(reqs, obstacles, view, memory):
+    """Place every bubble so that no two leader lines cross, no line runs
+    through another bubble, bubbles don't overlap, and they keep off the
+    dimension texts and id labels as far as they can.
+
+    Greedy, highest priority first (then left to right, for a stable order),
+    each bubble taking its best scoring candidate. memory keeps last frame's
+    choice per bubble; it is kept while it is nearly as good, so bubbles don't
+    jump about as the view turns."""
+    inside = view.adjusted(4, 4, -4, -4)
+    anchors = [r["anchor"] for r in reqs]
+    placed = []            # (box, leader a, leader b)
+    out = {}
+    for r in sorted(reqs, key=lambda r: (-r["prio"], r["anchor"][0], r["key"])):
+        a = r["anchor"]
+        best = None
+        scored = []
+        for cid, box in bubble_candidates(r, view):
+            end = leader_end(a, box)
+            s = cid[0] * 0.4
+            if not inside.contains(box):
+                s += 4000
+            for pbox, pa, pb in placed:
+                if box.intersects(pbox.adjusted(-4, -4, 4, 4)):
+                    s += 3000
+                if segments_cross(a, end, pa, pb):
+                    s += 2500
+                if segment_hits_rect(a, end, pbox):
+                    s += 2000
+                if segment_hits_rect(pa, pb, box):
+                    s += 2000
+            for ob in obstacles:
+                if box.intersects(ob):
+                    s += 120
+            for other in anchors:
+                if other is not a and box.contains(other[0], other[1]):
+                    s += 600
+            scored.append((s, cid, box, end))
+            if best is None or s < best[0]:
+                best = (s, cid, box, end)
+        prev = memory.get(r["key"])
+        if prev is not None:
+            for s, cid, box, end in scored:
+                if cid == prev and s <= best[0] + 150:
+                    best = (s, cid, box, end)
+                    break
+        memory[r["key"]] = best[1]
+        placed.append((best[2], a, best[3]))
+        out[r["key"]] = best[2]
+    return out
+
+
 def mark_color(mark):
     if (mark or {}).get("done"):
         return QColor(*NAMED_COLORS["green"])
@@ -438,6 +552,7 @@ class Poller(QObject):
     frame = Signal(object)    # (labels, screen positions, viewport, geos) or None
     celebrate = Signal(str)   # a sketch just reached 0 degrees of freedom
     notice = Signal(str)      # a short message for the corner of the view
+    dims = Signal(object)     # [(x, y)] of the dimension texts on screen
     status = Signal(str)
 
     def __init__(self):
@@ -559,6 +674,14 @@ class Poller(QObject):
                             break
                         scr.extend(r["result"])
                     if scr is not None:
+                        # where the sketch's dimension texts are, for bubbles to keep off
+                        dims = []
+                        if labels and any(t.get("note") for t in targets.values()):
+                            us = self.ctl.call("ui.selection")
+                            if us.get("ok"):
+                                dims = [(d["x"], d["y"]) for d in us["result"].get("dimensions", [])
+                                        if "x" in d and "y" in d]
+                        self.dims.emit(dims)
                         self.frame.emit((labels, scr, viewport, geos, feats))
                 else:
                     self.frame.emit(None)
@@ -934,6 +1057,8 @@ class Overlay(QWidget):
         self.timer = QTimer(self, interval=100, timeout=self.track)
         self.timer.start()
         self.notices = []            # [(text, since)]
+        self.dims = []               # screen points of the sketch's dimension texts
+        self.bubble_memory = {}      # mark key -> last chosen bubble place
         self.ask_req = None          # (mark key, global rect for the buttons)
         self.ask_panel = AskPanel()
         self.ask_panel.answered.connect(self.on_answer)
@@ -1291,9 +1416,13 @@ class Overlay(QWidget):
         p.setClipRegion(self.clip)
         for ft in feats:
             self.draw_feat(p, ft, pulse, note_at)
+        # bubbles: say what each one says and how big it is, place them all so
+        # their leader lines don't cross, then draw red/blue last, on top
         ask = None
-        for k, (pos, mark) in enumerate(note_at.values()):
-            asking = bool(mark.get("ask")) and not mark.get("answer") and ask is None
+        reqs = []
+        for pos, mark in note_at.values():
+            asking = (bool(mark.get("ask")) and not mark.get("answer")
+                      and not any(r["asking"] for r in reqs))
             note = mark.get("note") or ""
             # できた！ and それそれ！ go on a line of their own above the
             # instruction, which always stays readable
@@ -1312,18 +1441,28 @@ class Overlay(QWidget):
             lines = note.split("\n")
             w = max(fm.horizontalAdvance(s) for s in lines) + 20
             h = fm.height() * len(lines) + 10
+            choices, aw, ah = None, 0, 0
             if asking:                    # room for the answer buttons
                 choices = mark.get("choices") or list(ANSWERS)
                 aw, ah = AskPanel.measure(choices)
                 w = max(w, aw + 16)
                 h += ah + 8
-            box = QRectF(pos[0] + 30, pos[1] - 60 - h - (h + 8) * k, w, h)
-            if box.right() > view.right() - 8:
-                box.moveRight(pos[0] - 30)
-            if box.top() < view.top() + 8:
-                box.moveTop(pos[1] + 60)
+            reqs.append({"key": mark.get("key") or str(mark["_i"]), "anchor": (pos[0], pos[1]),
+                         "w": w, "h": h, "mark": mark, "note": note, "col": col, "f": f,
+                         "fm": fm, "asking": asking, "choices": choices, "aw": aw, "ah": ah,
+                         "prio": bubble_priority(mark, asking),
+                         "place": mark.get("place") or "auto"})
+        obstacles = [QRectF(x - 45, y - 11, 90, 22) for x, y in self.dims]
+        obstacles += [QRectF(pos[0] - 22, pos[1] - 12, 44, 24) for _, pos, _, _ in items]
+        boxes = layout_bubbles(reqs, obstacles, view, self.bubble_memory)
+        for r in sorted(reqs, key=lambda r: r["prio"]):
+            box, col, f, fm = boxes[r["key"]], r["col"], r["f"], r["fm"]
+            mark, note, asking = r["mark"], r["note"], r["asking"]
+            choices, aw, ah = r["choices"], r["aw"], r["ah"]
+            pos = r["anchor"]
+            end = leader_end(pos, box)
             p.setPen(QPen(col, 2))
-            p.drawLine(int(pos[0]), int(pos[1]), int(box.center().x()), int(box.center().y()))
+            p.drawLine(QPointF(*pos), QPointF(*end))
             p.setPen(Qt.NoPen)
             p.setBrush(col)
             p.drawRoundedRect(box, 6, 6)
@@ -1458,6 +1597,7 @@ def main():
     poller.frame.connect(ov.on_frame)
     poller.celebrate.connect(ov.on_celebrate)
     poller.notice.connect(ov.on_notice)
+    poller.dims.connect(lambda d: setattr(ov, "dims", d))
     threading.Thread(target=poller.run, daemon=True).start()
 
     tray = QSystemTrayIcon(tray_icon())

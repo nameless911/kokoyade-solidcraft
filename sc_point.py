@@ -77,6 +77,9 @@ def main():
                          "for feature: ids suppress, unsuppress, delete or roll. "
                          "Once the sketch has one tying all the ids, the bubble turns into "
                          "できた！✓ and the mark goes away; --wait prints done")
+    ap.add_argument("--place", choices=["auto", "top", "bottom", "left", "right"], default="auto",
+                    help="where the bubble goes from what it points at (default auto: "
+                         "wherever its line crosses no other)")
     ap.add_argument("--answer", metavar="KEY", help="print the answer given to that mark, if any")
     a = ap.parse_args()
 
@@ -110,6 +113,8 @@ def main():
             m["choices"] = ["Yes!", "No!"] + split(a.others)
     if a.expect:
         m["expect"] = a.expect
+    if a.place != "auto":
+        m["place"] = a.place
     if a.sketch:
         m["sketch"] = a.sketch
     if a.sec > 0:
