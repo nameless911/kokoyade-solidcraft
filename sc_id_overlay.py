@@ -328,6 +328,56 @@ def build_geo(ref, gid, geo):
     return Geo(f"{body} f{f['index']}", "face", f.get("point") or f["centroid"], lines)
 
 
+class PartyJudge:
+    """Decides when a sketch really got fully constrained by someone fixing it.
+
+    Celebrates only when, in the same sketch:
+      - it sat with dof > 0 for a while (STEADY s), then
+      - constraints were added (more than in that state), and
+      - dof is 0 and stays 0 for STEADY s,
+      - with a set of constraints never celebrated before, and
+      - not within COOLDOWN s of the last party for that sketch.
+    So undo/redo, rollbacks, an agent's trial edits and simply opening a
+    finished sketch don't set it off."""
+
+    STEADY = 1.0
+    COOLDOWN = 60.0
+
+    def __init__(self):
+        self.sketch = None
+        self.cur = None          # (dof, n constraints, signature, since)
+        self.open_state = None   # the last steady state with dof > 0: n constraints
+        self.done = set()        # signatures already celebrated
+        self.last_party = {}
+
+    def see(self, sk, now):
+        sid = sk.get("id")
+        cons = sk.get("constraints", [])
+        sig = (sid, tuple(sorted(c.get("id", "") for c in cons)))
+        dof = sk.get("dof")
+        if sid != self.sketch:
+            self.sketch, self.cur, self.open_state = sid, None, None
+        if self.cur is None or self.cur[2] != sig or self.cur[0] != dof:
+            self.cur = (dof, len(cons), sig, now)
+            return False
+        steady = now - self.cur[3] >= self.STEADY
+        if not steady:
+            return False
+        if dof:
+            self.open_state = len(cons)
+            return False
+        if (self.open_state is not None and len(cons) > self.open_state
+                and sig not in self.done
+                and now - self.last_party.get(sid, -1e9) > self.COOLDOWN):
+            self.done.add(sig)
+            self.last_party[sid] = now
+            self.open_state = None
+            return True
+        if self.open_state is not None and sig in self.done:
+            self.open_state = None
+        return False
+
+
 class Poller(QObject):
     frame = Signal(object)    # (labels, screen positions, viewport, geos) or None
     celebrate = Signal(str)   # a sketch just reached 0 degrees of freedom
@@ -357,7 +407,7 @@ class Poller(QObject):
     def run(self):
         labels, geos, last_sketch = [], [], 0.0
         viewport, have_sketch = None, None
-        cache, revision, last_dof = {}, None, None
+        cache, revision, party = {}, None, PartyJudge()
         while self.running:
             t0 = time.time()
             try:
@@ -400,12 +450,8 @@ class Poller(QObject):
                             viewport = ui["result"].get("viewport")
                         have_sketch = bool(sk)
                     if sk:
-                        # the moment a sketch becomes fully constrained: celebrate
-                        state = (sk.get("id"), sk.get("dof"))
-                        if (last_dof and last_dof[0] == state[0] and last_dof[1]
-                                and state[1] == 0):
+                        if party.see(sk, t0):
                             self.celebrate.emit(sk.get("name") or "")
-                        last_dof = state
                         self.status.emit(f"{sk.get('name')}: 線 {len(sk.get('curves', []))} 本")
                     else:
                         self.status.emit("スケッチの編集中ではありません")
