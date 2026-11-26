@@ -651,6 +651,14 @@ class Poller(QObject):
                     if sk:
                         if party.see(sk, t0):
                             self.celebrate.emit(sk.get("name") or "")
+                            # fully constrained: nothing left to point at in this sketch
+                            here = {e["id"] for e in sk.get("curves", []) + sk.get("points", [])}
+                            for m in {id(m): m for m in targets.values()}.values():
+                                ids = set(m.get("ids") or [])
+                                if (ids and ids <= here and not m.get("done")
+                                        and not (m.get("ask") and not m.get("answer"))):
+                                    record_done(m.get("key"))
+                                    m["done"] = True
                         self.status.emit(f"{sk.get('name')}: 線 {len(sk.get('curves', []))} 本")
                     else:
                         self.status.emit("スケッチの編集中ではありません")
@@ -831,14 +839,24 @@ def expectation_met(mark, sk):
     ids = set(mark.get("ids") or [])
     curves, points = sk.get("curves", []), sk.get("points", [])
     if want == "constrained":
-        # "未拘束ですよー": done once every id is fully constrained
+        # "未拘束ですよー": done once every id is fully constrained, or the
+        # whole sketch is (dof 0)
+        if sk.get("dof") == 0:
+            return True
         by_id = {e["id"]: e for e in curves + points}
         return bool(ids) and all(i in by_id and by_id[i].get("fully_constrained")
                                  for i in ids)
+    # a point given with curves ("l3 と a1 を正接に、つなぎ目は p10") only shows
+    # where: a constraint between the curves is enough
+    curve_ids = {c["id"] for c in curves}
+    wanted = [ids]
+    if ids & curve_ids and ids - curve_ids and want not in ("coincident", "midpoint"):
+        wanted.append(ids & curve_ids)
     for c in sk.get("constraints", []):
         if want != "any" and c.get("type") not in types:
             continue
-        if ids <= constraint_refs(c, curves, points):
+        refs = constraint_refs(c, curves, points)
+        if any(w <= refs for w in wanted):
             return True
     return False
 
