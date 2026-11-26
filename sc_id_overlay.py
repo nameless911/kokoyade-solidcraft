@@ -432,7 +432,8 @@ class Poller(QObject):
                     if sk:
                         # "l7 を水平に" style marks: done once the constraint is there
                         for m in {id(m): m for m in targets.values()}.values():
-                            if m.get("expect") and not m.get("done") and expectation_met(m, sk):
+                            if (not m.get("done") and not m.get("ask")
+                                    and expectation_met(m, sk)):
                                 record_done(m.get("key"))
                                 m["done"] = True
                     labels = build_labels(sk) if sk else []
@@ -596,10 +597,35 @@ def constraint_refs(c, curves, points):
     return out
 
 
+# words in a bubble that name a constraint, for marks given without --expect
+NOTE_WORDS = [
+    ("perpendicular", ("直交", "垂直に交わ", "直角")),
+    ("parallel", ("平行",)),
+    ("horizontal", ("水平",)),
+    ("vertical", ("垂直",)),
+    ("tangent", ("接線", "接する", "接して")),
+    ("midpoint", ("中点",)),
+    ("equal", ("等しく", "同じ長さ", "等長")),
+    ("coincident", ("一致", "重ね", "の上に")),
+    ("dimension", ("寸法", "長さ", "距離", "直径", "半径", "角度", "mm")),
+]
+
+
+def guess_expect(note):
+    """The constraint a bubble's text asks for, or None. A question is not a
+    request, so text with ？ or ? is left alone."""
+    if not note or "？" in note or "?" in note:
+        return None
+    for kind, words in NOTE_WORDS:
+        if any(w in note for w in words):
+            return kind
+    return None
+
+
 def expectation_met(mark, sk):
     """Whether the sketch now has the constraint the mark asks for: one of the
     expected type that ties every id of the mark."""
-    want = mark.get("expect")
+    want = mark.get("expect") or guess_expect(mark.get("note"))
     if not want:
         return False
     types = EXPECT_ALIASES.get(want, {want})

@@ -98,6 +98,7 @@ python sc_point.py l11 l12 --note "この2本を平行に" --expect parallel --w
 - 種類は `horizontal`、`vertical`、`parallel`、`perpendicular`、`coincident`、`tangent`、`equal`、`midpoint`、`dimension`（寸法ならどれでも）、`any` です。
 - 印の ID をすべて結ぶ、その種類の拘束があれば「できた」とします。すでに付いている場合は、すぐに「できた」になります。
 - `--wait` を付けると、できた時点で `done` を表示して終わります。
+- `--expect` がない印でも、吹き出しの文に「一致」「水平」「垂直」「平行」「長さ」「mm」などがあれば、その種類として判別します。「？」で終わる質問は、判別しません。
 
 中身は `%LOCALAPPDATA%\sc_id_overlay\highlight.json` に書かれます。形式は `{"marks": [{"key", "ids", "note", "color", "sketch"?, "until"?}]}` で、直接書いても動きます。
 
