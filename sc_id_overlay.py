@@ -521,13 +521,14 @@ COL = {
 
 class Overlay(QWidget):
     def __init__(self):
-        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+        super().__init__(None, Qt.FramelessWindowHint | Qt.Tool
                          | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.show_labels = True
         self.show_points = True
         self.data = None
+        self.owner = None
         self.client = QRect()
         self.clip = QRegion()
         self.f_curve = QFont("Cascadia Mono", 10, QFont.Bold)
@@ -597,12 +598,26 @@ class Overlay(QWidget):
 
     def track(self):
         main, others = solidcraft_windows()
+        # stays while SolidCraft is in the background too: the overlay is owned
+        # by SolidCraft's window, so it sits just above it in the z-order and
+        # other apps' windows cover it the way they cover SolidCraft
         visible = (self.show_labels and main is not None and self.data is not None
-                   and not user32.IsIconic(main) and app_is_foreground(main, others))
+                   and not user32.IsIconic(main) and user32.IsWindowVisible(main))
         if not visible:
             if self.isVisible():
                 self.hide()
             return
+        if main != self.owner:
+            self.owner = main
+            if self.isVisible():
+                self.hide()          # re-shown below with the new owner
+        if not self.isVisible():
+            self.show()
+            hwnd = int(self.winId())
+            # GWLP_HWNDPARENT sets the owner: an owned window always stays just
+            # above its owner, and goes behind other apps together with it
+            user32.SetWindowLongPtrW.argtypes = [W.HWND, ctypes.c_int, ctypes.c_ssize_t]
+            user32.SetWindowLongPtrW(hwnd, -8, main)
         client = client_rect_on_screen(main)
         if client != self.client:
             self.client = client
@@ -612,8 +627,6 @@ class Overlay(QWidget):
         for h in others:
             region = region.subtracted(QRegion(window_rect(h).translated(-client.x(), -client.y())))
         self.clip = region
-        if not self.isVisible():
-            self.show()
         self.update()
 
     @staticmethod
