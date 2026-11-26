@@ -1295,19 +1295,23 @@ class Overlay(QWidget):
         for k, (pos, mark) in enumerate(note_at.values()):
             asking = bool(mark.get("ask")) and not mark.get("answer") and ask is None
             note = mark.get("note") or ""
+            # できた！ and それそれ！ go on a line of their own above the
+            # instruction, which always stays readable
             if mark.get("done"):
-                note = f"できた！✓ {note}".strip()
+                note = f"できた！✓\n{note}" if note else "できた！✓"
                 asking = False
             elif mark.get("answer"):
                 note = f"{note} → {mark['answer']}" if note else mark["answer"]
             elif not asking and mark["_i"] in found:
-                note = "それそれ！"
+                note = f"それそれ！\n{note}" if note else "それそれ！"
             if not note:
                 continue
             col = mark_color(mark)
             f = QFont("Yu Gothic UI", 12, QFont.Bold)
             fm = QFontMetrics(f)
-            w, h = fm.horizontalAdvance(note) + 20, fm.height() + 10
+            lines = note.split("\n")
+            w = max(fm.horizontalAdvance(s) for s in lines) + 20
+            h = fm.height() * len(lines) + 10
             if asking:                    # room for the answer buttons
                 choices = mark.get("choices") or list(ANSWERS)
                 aw, ah = AskPanel.measure(choices)
