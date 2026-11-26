@@ -86,6 +86,19 @@ python sc_point.py --answer l7
 
 答えると、ボタンが消えて、吹き出しが「質問 → 選んだ答え」に変わります。答えは `%LOCALAPPDATA%\sc_id_overlay\answers.jsonl` にも記録します。
 
+### 拘束が付いたら「できた！」にする
+
+指すときに、付けてほしい拘束の種類を `--expect` で書いておけます。スケッチにその拘束が付くと、吹き出しが緑の「できた！✓」に変わり、4 秒ほどで消えます。
+
+```powershell
+python sc_point.py l7 --note "水平にしてね" --expect horizontal --wait 300
+python sc_point.py l11 l12 --note "この2本を平行に" --expect parallel --wait 300
+```
+
+- 種類は `horizontal`、`vertical`、`parallel`、`perpendicular`、`coincident`、`tangent`、`equal`、`midpoint`、`dimension`（寸法ならどれでも）、`any` です。
+- 印の ID をすべて結ぶ、その種類の拘束があれば「できた」とします。すでに付いている場合は、すぐに「できた」になります。
+- `--wait` を付けると、できた時点で `done` を表示して終わります。
+
 中身は `%LOCALAPPDATA%\sc_id_overlay\highlight.json` に書かれます。形式は `{"marks": [{"key", "ids", "note", "color", "sketch"?, "until"?}]}` で、直接書いても動きます。
 
 ## 制約

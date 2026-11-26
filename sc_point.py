@@ -24,7 +24,7 @@ import time
 HIGHLIGHT_FILE = os.path.join(os.environ["LOCALAPPDATA"], "sc_id_overlay", "highlight.json")
 
 
-def load():
+def load(keep_done=False):
     try:
         with open(HIGHLIGHT_FILE, encoding="utf-8") as f:
             h = json.load(f)
@@ -34,7 +34,9 @@ def load():
     if marks is None:
         marks = [h] if h.get("ids") else []
     now = time.time()
-    return [m for m in marks if not (m.get("until") and now > m["until"])]
+    # a done mark that has faded out still answers --wait
+    return [m for m in marks
+            if not (m.get("until") and now > m["until"]) or (keep_done and m.get("done"))]
 
 
 def save(marks):
@@ -69,6 +71,11 @@ def main():
     ap.add_argument("--others", metavar="A,B",
                     help="with --ask: keep Yes! and No! and put these after them, "
                          "in place of 部分的にそう (as many as you like)")
+    ap.add_argument("--expect", metavar="TYPE",
+                    help="the constraint this mark asks for: horizontal, vertical, parallel, "
+                         "perpendicular, coincident, tangent, equal, midpoint, dimension or any. "
+                         "Once the sketch has one tying all the ids, the bubble turns into "
+                         "できた！✓ and the mark goes away; --wait prints done")
     ap.add_argument("--answer", metavar="KEY", help="print the answer given to that mark, if any")
     a = ap.parse_args()
 
@@ -100,6 +107,8 @@ def main():
             m["choices"] = split(a.choices)
         elif a.others:
             m["choices"] = ["Yes!", "No!"] + split(a.others)
+    if a.expect:
+        m["expect"] = a.expect
     if a.sketch:
         m["sketch"] = a.sketch
     if a.sec > 0:
@@ -108,13 +117,16 @@ def main():
     marks.append(m)
     save(marks)
     print(f"pointing at {' '.join(a.ids)} (key: {key})")
-    if a.ask and a.wait > 0:
+    if (a.ask or a.expect) and a.wait > 0:
         end = time.time() + a.wait
         while time.time() < end:
-            m = next((m for m in load() if m.get("key") == key), None)
+            m = next((m for m in load(keep_done=True) if m.get("key") == key), None)
             if m is None:
-                print("(the question was removed)")
+                print("(the mark was removed)")
                 sys.exit(2)
+            if m.get("done"):
+                print("done")
+                return
             if m.get("answer"):
                 print(m["answer"])
                 return

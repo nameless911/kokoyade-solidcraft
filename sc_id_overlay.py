@@ -45,6 +45,8 @@ NAMED_COLORS = {
 
 
 def mark_color(mark):
+    if (mark or {}).get("done"):
+        return QColor(*NAMED_COLORS["green"])
     c = (mark or {}).get("color") or "pink"
     if c in NAMED_COLORS:
         return QColor(*NAMED_COLORS[c])
@@ -427,6 +429,12 @@ class Poller(QObject):
                         r = self.ctl.engine("sketch.inspect", {"sketch": d["active_sketch"]})
                         sk = r["result"] if r.get("ok") else None
                     targets = read_highlight(sk.get("name") if sk else None)
+                    if sk:
+                        # "l7 を水平に" style marks: done once the constraint is there
+                        for m in {id(m): m for m in targets.values()}.values():
+                            if m.get("expect") and not m.get("done") and expectation_met(m, sk):
+                                record_done(m.get("key"))
+                                m["done"] = True
                     labels = build_labels(sk) if sk else []
                     if sk:
                         sel = self.ctl.engine("selection.get")
@@ -563,6 +571,68 @@ COL = {
     "sel_fg": QColor(0, 0, 0),
     "free": QColor(110, 200, 255),
 }
+
+
+# ---------------------------------------------------------------- expected constraints
+
+DIMENSION_TYPES = {"length", "distance", "distance_x", "distance_y", "diameter", "radius",
+                   "line_angle", "angle", "offset_distance"}
+EXPECT_ALIASES = {"coincident": {"coincident", "point_on_curve"},
+                  "dimension": DIMENSION_TYPES}
+
+
+def constraint_refs(c, curves, points):
+    """The ids a constraint ties: its l/c/a/b fields index curves, p/q points."""
+    out = set()
+    for k, v in c.items():
+        if not isinstance(v, int) or isinstance(v, bool):
+            continue
+        if k in ("l", "c", "a", "b") and 0 <= v < len(curves):
+            out.add(curves[v]["id"])
+        elif k in ("p", "q") and 0 <= v < len(points):
+            out.add(points[v]["id"])
+    if isinstance(c.get("output"), str):
+        out.add(c["output"])
+    return out
+
+
+def expectation_met(mark, sk):
+    """Whether the sketch now has the constraint the mark asks for: one of the
+    expected type that ties every id of the mark."""
+    want = mark.get("expect")
+    if not want:
+        return False
+    types = EXPECT_ALIASES.get(want, {want})
+    ids = set(mark.get("ids") or [])
+    curves, points = sk.get("curves", []), sk.get("points", [])
+    for c in sk.get("constraints", []):
+        if want != "any" and c.get("type") not in types:
+            continue
+        if ids <= constraint_refs(c, curves, points):
+            return True
+    return False
+
+
+DONE_SECONDS = 4.0     # how long "できた！" stays before the mark goes away
+
+
+def record_done(key):
+    """Mark a mark as done in highlight.json; it disappears DONE_SECONDS later."""
+    try:
+        with open(HIGHLIGHT_FILE, encoding="utf-8") as f:
+            h = json.load(f)
+    except (OSError, ValueError):
+        return
+    now = time.time()
+    for m in h.get("marks", []):
+        if m.get("key") == key and not m.get("done"):
+            m["done"] = True
+            m["done_at"] = now
+            m["until"] = now + DONE_SECONDS
+    tmp = HIGHLIGHT_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(h, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, HIGHLIGHT_FILE)
 
 
 ANSWERS = ("Yes!", "No!", "部分的にそう")
@@ -925,7 +995,10 @@ class Overlay(QWidget):
         for k, (pos, mark) in enumerate(note_at.values()):
             asking = bool(mark.get("ask")) and not mark.get("answer") and ask is None
             note = mark.get("note") or ""
-            if mark.get("answer"):
+            if mark.get("done"):
+                note = f"できた！✓ {note}".strip()
+                asking = False
+            elif mark.get("answer"):
                 note = f"{note} → {mark['answer']}" if note else mark["answer"]
             elif not asking and mark["_i"] in found:
                 note = "それそれ！"
