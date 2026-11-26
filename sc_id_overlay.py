@@ -300,6 +300,60 @@ def edge_polyline(e, n=12):
     return pts
 
 
+def update_marks(change):
+    """Read highlight.json, let change(marks) edit the list, write it back."""
+    try:
+        with open(HIGHLIGHT_FILE, encoding="utf-8") as f:
+            h = json.load(f)
+    except (OSError, ValueError):
+        return
+    h["marks"] = change(h.get("marks", []))
+    tmp = HIGHLIGHT_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(h, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, HIGHLIGHT_FILE)
+
+
+def remove_mark(key):
+    update_marks(lambda ms: [m for m in ms if m.get("key") != key])
+
+
+def stale_reason(ref, gid, mark, geo):
+    """Why a face/edge mark no longer points where it was meant to, or None.
+
+    A face or edge given by its number is pinned to the name it had when the
+    overlay first saw it (kept in the mark as pins); when the model changes and
+    that number now holds another face, the mark is stale. One given by its
+    name follows the name, and is stale once the name is gone."""
+    kind, body, which = ref
+    if kind == "body":
+        return None
+    items = geo["faces"] if kind == "face" else geo["edges"]
+    word = "面" if kind == "face" else "辺"
+    if not which.isdigit():
+        if any(i.get("name") == which for i in items):
+            return None
+        return f"{body} の{word}「{which}」がなくなったので、印を消しました"
+    item = next((i for i in items if str(i.get("index")) == which), None)
+    pins = mark.setdefault("pins", {})
+    if gid not in pins:
+        if item is None:
+            return f"{body} に{word}の番号 {which} がないので、印を消しました"
+        pins[gid] = item.get("name")
+        key = mark.get("key")
+
+        def pin(ms):
+            for m in ms:
+                if m.get("key") == key:
+                    m.setdefault("pins", {})[gid] = item.get("name")
+            return ms
+        update_marks(pin)
+        return None
+    if item is None or item.get("name") != pins[gid]:
+        return f"{body} の{word}の番号が変わったので、{word} {which} の印を消しました"
+    return None
+
+
 class Geo:
     __slots__ = ("text", "kind", "world", "lines", "target")
 
@@ -383,6 +437,7 @@ class PartyJudge:
 class Poller(QObject):
     frame = Signal(object)    # (labels, screen positions, viewport, geos) or None
     celebrate = Signal(str)   # a sketch just reached 0 degrees of freedom
+    notice = Signal(str)      # a short message for the corner of the view
     status = Signal(str)
 
     def __init__(self):
@@ -449,7 +504,14 @@ class Poller(QObject):
                         if not ref:
                             continue
                         geo = self.body_geometry(ref[1], cache, t0)
-                        g = geo and build_geo(ref, gid, geo)
+                        if not geo:
+                            continue      # rolled back or not built: keep the mark
+                        why = stale_reason(ref, gid, mark, geo)
+                        if why:
+                            remove_mark(mark.get("key"))
+                            self.notice.emit(why)
+                            continue
+                        g = build_geo(ref, gid, geo)
                         if g:
                             g.target = mark
                             geos.append(g)
@@ -871,6 +933,7 @@ class Overlay(QWidget):
         self.f_point = QFont("Cascadia Mono", 8)
         self.timer = QTimer(self, interval=100, timeout=self.track)
         self.timer.start()
+        self.notices = []            # [(text, since)]
         self.ask_req = None          # (mark key, global rect for the buttons)
         self.ask_panel = AskPanel()
         self.ask_panel.answered.connect(self.on_answer)
@@ -969,7 +1032,8 @@ class Overlay(QWidget):
         # stays while SolidCraft is in the background too: the overlay is owned
         # by SolidCraft's window, so it sits just above it in the z-order and
         # other apps' windows cover it the way they cover SolidCraft
-        visible = (self.show_labels and main is not None and self.data is not None
+        visible = (self.show_labels and main is not None
+                   and (self.data is not None or self.notice_on())
                    and not user32.IsIconic(main) and user32.IsWindowVisible(main))
         if not visible:
             if self.isVisible():
@@ -1085,8 +1149,47 @@ class Overlay(QWidget):
         p.drawText(box, Qt.AlignCenter, text)
         note_at.setdefault(ft.target["_i"], ((x, box.top()), ft.target))
 
+    NOTICE_SECONDS = 6.0
+
+    def on_notice(self, text):
+        self.notices = [(t, s) for t, s in self.notices if time.time() - s < self.NOTICE_SECONDS]
+        self.notices.append((text, time.time()))
+        self.track()
+
+    def notice_on(self):
+        return any(time.time() - s < self.NOTICE_SECONDS for _, s in self.notices)
+
+    def draw_notices(self, p, view):
+        """Short messages in the top-left corner of the 3D view, fading out."""
+        f = QFont("Yu Gothic UI", 11, QFont.Bold)
+        fm = QFontMetrics(f)
+        y = view.top() + 160          # below the ribbon, which floats over the view
+        for text, since in self.notices:
+            age = time.time() - since
+            if age >= self.NOTICE_SECONDS:
+                continue
+            fade = min(1.0, (self.NOTICE_SECONDS - age) / 1.0)
+            w, h = fm.horizontalAdvance(text) + 24, fm.height() + 12
+            box = QRectF(view.left() + 16, y, w, h)
+            bg = QColor(40, 110, 220)
+            bg.setAlphaF(0.92 * fade)
+            p.setPen(Qt.NoPen)
+            p.setBrush(bg)
+            p.drawRoundedRect(box, 8, 8)
+            fg = QColor(255, 255, 255)
+            fg.setAlphaF(fade)
+            p.setPen(fg)
+            p.setFont(f)
+            p.drawText(box, Qt.AlignCenter, text)
+            y += h + 6
+
     def paintEvent(self, _):
         if not self.data:
+            if self.notice_on():
+                p = QPainter(self)
+                p.setClipRegion(self.clip)
+                self.draw_notices(p, QRectF(0, 34, self.width(), self.height() - 34))
+                p.end()
             return
         labels, scr, vp, geos, feats = self.data
         p = QPainter(self)
@@ -1303,6 +1406,8 @@ class Overlay(QWidget):
                 p.drawEllipse(int(x) - 2, int(y) - 2, 4, 4)
         if self.party:
             self.draw_party(p, view)
+        if self.notice_on():
+            self.draw_notices(p, view)
         p.end()
 
 
@@ -1348,6 +1453,7 @@ def main():
     poller = Poller()
     poller.frame.connect(ov.on_frame)
     poller.celebrate.connect(ov.on_celebrate)
+    poller.notice.connect(ov.on_notice)
     threading.Thread(target=poller.run, daemon=True).start()
 
     tray = QSystemTrayIcon(tray_icon())
