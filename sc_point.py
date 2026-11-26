@@ -2,6 +2,10 @@
 
   python sc_point.py l16 l17 --note "この2本を平行に"          # replace all marks
   python sc_point.py p3 p14 --add --key pick --color blue --note "この2点を選んでください"
+  python sc_point.py l7 --ask "この線を水平にしますか？" --wait 120  # ask; prints Yes! / No! / 部分的にそう
+  python sc_point.py l7 --ask "水平にしますか？" --others "垂直がいい,あとで" --wait 120   # Yes! No! + your own
+  python sc_point.py body:Body1 --ask "どの面に穴を開けますか？" --choices "上の面,下の面,側面"  # all your own
+  python sc_point.py --answer l7                               # the answer to an earlier question
   python sc_point.py --remove pick                             # remove one mark
   python sc_point.py --clear                                   # remove every mark
   python sc_point.py --list
@@ -54,9 +58,25 @@ def main():
     ap.add_argument("--remove", metavar="KEY", help="remove the mark with this key")
     ap.add_argument("--clear", action="store_true", help="remove every mark")
     ap.add_argument("--list", action="store_true", help="print the marks in force")
+    ap.add_argument("--ask", metavar="QUESTION",
+                    help="a question with Yes! / No! / 部分的にそう buttons on the bubble")
+    ap.add_argument("--wait", type=float, default=0, metavar="SEC",
+                    help="with --ask: wait this long for the answer and print it "
+                         "(exit code 0 answered, 2 no answer)")
+    ap.add_argument("--choices", metavar="A,B,C",
+                    help="with --ask: the answer buttons, comma separated "
+                         "(default: Yes!,No!,部分的にそう)")
+    ap.add_argument("--others", metavar="A,B",
+                    help="with --ask: keep Yes! and No! and put these after them, "
+                         "in place of 部分的にそう (as many as you like)")
+    ap.add_argument("--answer", metavar="KEY", help="print the answer given to that mark, if any")
     a = ap.parse_args()
 
     marks = load()
+    if a.answer:
+        m = next((m for m in marks if m.get("key") == a.answer), None)
+        print((m or {}).get("answer") or "(no answer yet)")
+        sys.exit(0 if m and m.get("answer") else 2)
     if a.list:
         print(json.dumps(marks, ensure_ascii=False, indent=1))
         return
@@ -72,7 +92,14 @@ def main():
     if not a.ids:
         ap.error("give ids, or --remove / --clear / --list")
     key = a.key or " ".join(a.ids)
-    m = {"key": key, "ids": a.ids, "note": a.note, "color": a.color}
+    m = {"key": key, "ids": a.ids, "note": a.ask or a.note, "color": a.color}
+    if a.ask:
+        m["ask"] = True
+        split = lambda s: [c.strip() for c in s.split(",") if c.strip()]
+        if a.choices:
+            m["choices"] = split(a.choices)
+        elif a.others:
+            m["choices"] = ["Yes!", "No!"] + split(a.others)
     if a.sketch:
         m["sketch"] = a.sketch
     if a.sec > 0:
@@ -81,6 +108,19 @@ def main():
     marks.append(m)
     save(marks)
     print(f"pointing at {' '.join(a.ids)} (key: {key})")
+    if a.ask and a.wait > 0:
+        end = time.time() + a.wait
+        while time.time() < end:
+            m = next((m for m in load() if m.get("key") == key), None)
+            if m is None:
+                print("(the question was removed)")
+                sys.exit(2)
+            if m.get("answer"):
+                print(m["answer"])
+                return
+            time.sleep(0.3)
+        print("(no answer yet)")
+        sys.exit(2)
 
 
 if __name__ == "__main__":

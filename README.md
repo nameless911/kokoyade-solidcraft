@@ -65,6 +65,27 @@ python sc_point.py --list
 - 隠れた面や辺も、手前の形を透かして描きます。
 - 画面の外にあるものは、画面の端に矢印と ID で示します。
 
+### 吹き出しで質問する
+
+吹き出しにボタンを付けて、作業者にその場で答えてもらえます。
+
+```powershell
+python sc_point.py l7 --ask "この線を水平にしますか？" --wait 120
+python sc_point.py l7 --ask "水平にしますか？" --others "垂直がいい,あとで" --wait 120
+python sc_point.py body:Body1 --ask "どの面に穴を開けますか？" --choices "上の面,下の面,側面" --wait 120
+python sc_point.py --answer l7
+```
+
+| オプション | 意味 |
+|---|---|
+| `--ask 質問` | 吹き出しに質問と答えのボタンを出します。既定のボタンは `Yes!`、`No!`、`部分的にそう` です |
+| `--others A,B` | `Yes!` と `No!` を残し、3 つ目から先を好きな言葉にします。数はいくつでも構いません |
+| `--choices A,B,C` | ボタンを全部、好きな言葉にします |
+| `--wait 秒` | 答えが来るまで待ち、選ばれた言葉を表示します。時間切れのときは、終了コード 2 で終わります |
+| `--answer KEY` | 前に出した質問の答えを表示します |
+
+答えると、ボタンが消えて、吹き出しが「質問 → 選んだ答え」に変わります。答えは `%LOCALAPPDATA%\sc_id_overlay\answers.jsonl` にも記録します。
+
 中身は `%LOCALAPPDATA%\sc_id_overlay\highlight.json` に書かれます。形式は `{"marks": [{"key", "ids", "note", "color", "sketch"?, "until"?}]}` で、直接書いても動きます。
 
 ## 制約

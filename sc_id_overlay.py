@@ -565,6 +565,84 @@ COL = {
 }
 
 
+ANSWERS = ("Yes!", "No!", "部分的にそう")
+ANSWER_LOG = os.path.join(os.path.dirname(HIGHLIGHT_FILE), "answers.jsonl")
+
+
+def record_answer(key, answer):
+    """Write the person's answer into its mark (sc_point.py --wait reads it)
+    and append it to answers.jsonl."""
+    try:
+        with open(HIGHLIGHT_FILE, encoding="utf-8") as f:
+            h = json.load(f)
+    except (OSError, ValueError):
+        return
+    question = ""
+    for m in h.get("marks", []):
+        if m.get("key") == key:
+            m["answer"] = answer
+            m["answered_at"] = time.time()
+            question = m.get("note", "")
+    tmp = HIGHLIGHT_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(h, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, HIGHLIGHT_FILE)
+    with open(ANSWER_LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"key": key, "question": question, "answer": answer,
+                            "at": time.time()}, ensure_ascii=False) + "\n")
+
+
+class AskPanel(QWidget):
+    """The clickable answer buttons under a question bubble. The overlay
+    itself lets clicks through, so the buttons live in a window of their own."""
+
+    HEIGHT, GAP, PAD = 34, 6, 28
+    STYLES = {"Yes!": "#1fa55a", "No!": "#d83a3a", "部分的にそう": "#d98a00"}
+    OTHER = ["#2f7de1", "#8a4fe0", "#d93fa0", "#178f8f", "#6b7280"]
+    answered = Signal(str, str)
+
+    @classmethod
+    def font(cls):
+        return QFont("Yu Gothic UI", 11, QFont.Bold)
+
+    @classmethod
+    def measure(cls, choices):
+        fm = QFontMetrics(cls.font())
+        w = sum(fm.horizontalAdvance(c) + cls.PAD for c in choices) + cls.GAP * (len(choices) - 1)
+        return w, cls.HEIGHT
+
+    def __init__(self):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        from PySide6.QtWidgets import QHBoxLayout
+        self.lay = QHBoxLayout(self)
+        self.lay.setContentsMargins(0, 0, 0, 0)
+        self.lay.setSpacing(self.GAP)
+        self.key = None
+        self.choices = None
+
+    def set_choices(self, choices):
+        if choices == self.choices:
+            return
+        from PySide6.QtWidgets import QPushButton
+        while self.lay.count():
+            self.lay.takeAt(0).widget().deleteLater()
+        self.choices = list(choices)
+        fm = QFontMetrics(self.font())
+        for i, a in enumerate(self.choices):
+            col = self.STYLES.get(a, self.OTHER[i % len(self.OTHER)])
+            b = QPushButton(a)
+            b.setFixedWidth(fm.horizontalAdvance(a) + self.PAD)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setStyleSheet(
+                f"QPushButton {{ background: {col}; color: white; border: 2px solid white;"
+                f" border-radius: 8px; font: bold 11pt 'Yu Gothic UI'; padding: 2px 4px; }}"
+                f"QPushButton:hover {{ background: white; color: {col}; }}")
+            b.clicked.connect(lambda _=False, a=a: self.answered.emit(self.key or "", a))
+            self.lay.addWidget(b)
+
+
 class Overlay(QWidget):
     def __init__(self):
         super().__init__(None, Qt.FramelessWindowHint | Qt.Tool
@@ -583,11 +661,45 @@ class Overlay(QWidget):
         self.f_point = QFont("Cascadia Mono", 8)
         self.timer = QTimer(self, interval=100, timeout=self.track)
         self.timer.start()
+        self.ask_req = None          # (mark key, global rect for the buttons)
+        self.ask_panel = AskPanel()
+        self.ask_panel.answered.connect(self.on_answer)
         self.party = None            # (start time, sketch name, confetti)
         self.party_timer = QTimer(self, interval=33, timeout=self.update)
 
     def on_frame(self, data):
         self.data = data
+        self.update()
+
+    def place_ask(self):
+        panel = self.ask_panel
+        if not self.ask_req or not self.isVisible():
+            if panel.isVisible():
+                panel.hide()
+            return
+        key, rect, choices = self.ask_req
+        panel.key = key
+        panel.set_choices(choices)
+        if panel.geometry() != rect:
+            panel.setGeometry(rect)
+        if not panel.isVisible():
+            panel.show()
+            # owned by the overlay: always just above it
+            user32.SetWindowLongPtrW.argtypes = [W.HWND, ctypes.c_int, ctypes.c_ssize_t]
+            user32.SetWindowLongPtrW(int(panel.winId()), -8, int(self.winId()))
+
+    def on_answer(self, key, answer):
+        record_answer(key, answer)
+        self.ask_req = None
+        self.ask_panel.hide()
+        # show the answer at once, before the next poll re-reads the marks
+        if self.data:
+            for lb in self.data[0]:
+                if lb.target is not None and lb.target.get("key") == key:
+                    lb.target["answer"] = answer
+            for g in self.data[3]:
+                if g.target is not None and g.target.get("key") == key:
+                    g.target["answer"] = answer
         self.update()
 
     PARTY_SECONDS = 3.5
@@ -652,6 +764,8 @@ class Overlay(QWidget):
         if not visible:
             if self.isVisible():
                 self.hide()
+            if self.ask_panel.isVisible():
+                self.ask_panel.hide()
             return
         if main != self.owner:
             self.owner = main
@@ -807,14 +921,25 @@ class Overlay(QWidget):
             p.setFont(f)
             p.setPen(Qt.white)
             p.drawText(box, Qt.AlignCenter, g.text)
+        ask = None
         for k, (pos, mark) in enumerate(note_at.values()):
-            note = "それそれ！" if mark["_i"] in found else mark.get("note")
+            asking = bool(mark.get("ask")) and not mark.get("answer") and ask is None
+            note = mark.get("note") or ""
+            if mark.get("answer"):
+                note = f"{note} → {mark['answer']}" if note else mark["answer"]
+            elif not asking and mark["_i"] in found:
+                note = "それそれ！"
             if not note:
                 continue
             col = mark_color(mark)
             f = QFont("Yu Gothic UI", 12, QFont.Bold)
             fm = QFontMetrics(f)
             w, h = fm.horizontalAdvance(note) + 20, fm.height() + 10
+            if asking:                    # room for the answer buttons
+                choices = mark.get("choices") or list(ANSWERS)
+                aw, ah = AskPanel.measure(choices)
+                w = max(w, aw + 16)
+                h += ah + 8
             box = QRectF(pos[0] + 30, pos[1] - 60 - h - 8 * k, w, h)
             if box.right() > view.right() - 8:
                 box.moveRight(pos[0] - 30)
@@ -827,7 +952,17 @@ class Overlay(QWidget):
             p.drawRoundedRect(box, 6, 6)
             p.setPen(Qt.white)
             p.setFont(f)
-            p.drawText(box, Qt.AlignCenter, note)
+            if asking:
+                text_box = QRectF(box.left(), box.top(), box.width(), fm.height() + 10)
+                p.drawText(text_box, Qt.AlignCenter, note)
+                bx = box.center().x() - aw / 2
+                by = box.bottom() - ah - 8
+                tl = self.mapToGlobal(QRectF(bx, by, 0, 0).topLeft().toPoint())
+                ask = (mark.get("key"), QRect(tl.x(), tl.y(), int(aw), int(ah)), choices)
+            else:
+                p.drawText(box, Qt.AlignCenter, note)
+        self.ask_req = ask
+        QTimer.singleShot(0, self.place_ask)
 
         for lb, pos, a, b in items:
             font = self.f_point if lb.kind == "point" else (self.f_cons if lb.construction else self.f_curve)
